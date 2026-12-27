@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/home/mariano/VoiceChatbox
 EnvironmentFile=/home/mariano/VoiceChatbox/.env
-ExecStart=/home/mariano/VoiceChatbox/.venv/bin/python -m src.main --live-recognition --vosk --chatgpt
+# Vosk: wake/stop commands + live display; Parakeet: transcribes the questions
+ExecStart=/home/mariano/VoiceChatbox/.venv/bin/python -m src.main --live-recognition --vosk --parakeet --chatgpt
 Restart=on-failure
 RestartSec=2
 

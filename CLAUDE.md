@@ -21,7 +21,8 @@ Run (always as a module from the repo root — the code uses relative imports):
 ```bash
 python -m src.main                                   # classic PTT loop, voice mode selection (echo/chatbox)
 python -m src.main --mode chatbox                    # skip voice mode selection
-python -m src.main --live-recognition --vosk --chatgpt   # production path (used by scripts/chatbox.service)
+python -m src.main --live-recognition --vosk --parakeet --chatgpt   # production path (scripts/chatbox.service)
+python tests/test_parakeet.py [file.wav ...]         # manual Parakeet benchmark (not collected by pytest)
 python -m src.main --live-recognition --ptt [--vosk] [--chatgpt]
 python -m src.main --live-recognition --vosk --multilang [--combined|--all]
 python -m src.main --live-recognition --vosk --smart-multilang
@@ -52,6 +53,7 @@ Version string lives in `src/__init__.py` (`__version__`).
 - continuous `sd.InputStream` callback → queue → `_process_frame` per 30 ms frame
 - HPF + gain-capped RMS-AGC, adaptive RMS noise floor, and WebRTC VAD with a speech-ratio gate and hangover
 - pre-roll buffer, per-utterance streaming Vosk recognizer (`_begin_utterance` / `_feed_utt` / `_end_utterance`), finalization after `VOSK_PAUSE_DURATION` silence
+- optional Parakeet (`--parakeet` / `USE_PARAKEET`, [src/parakeet_stt.py](src/parakeet_stt.py), sherpa-onnx, model in `PARAKEET_MODEL_DIR`): an utterance that *starts while listening* is buffered and transcribed by Parakeet in `_end_utterance`, synchronously in the main loop; Vosk text is the fallback. Utterances in pause keep the Vosk command grammar, and Vosk still provides the live partials. If the model fails to load, the app continues with Vosk only.
 - capture at 16 kHz if the device allows it, otherwise 48/44.1 kHz through `StreamResampler` ([src/resample.py](src/resample.py), stateful anti-alias FIR; never decimate with `audio[::3]`)
 
 **Voice commands** ([src/voice_commands.py](src/voice_commands.py)): a command only counts if it is the *whole* utterance (normalized; spaces ignored), so "Wann startet das Spiel" is a question, not `start`. Fuzzy matching (SequenceMatcher, plus `WAKE_ALIASES` for Vosk mishearings) is only used while paused (`fuzzy=not self.listening_active`). A consequence: "ok google wie spät ist es" in one breath is not a wake command; the user has to pause after the wake phrase.

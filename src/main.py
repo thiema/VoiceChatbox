@@ -225,7 +225,10 @@ def main():
                         from .speech_recognition_vosk import run_live_vosk_recognition
                         settings = load_settings()
                         model_path = settings.vosk_model_path or "models/vosk-model-de-0.22"
-                        run_live_vosk_recognition(model_path, enable_chatgpt=use_chatgpt)
+                        use_parakeet = True if "--parakeet" in sys.argv else None  # None → USE_PARAKEET
+                        run_live_vosk_recognition(
+                            model_path, enable_chatgpt=use_chatgpt, use_parakeet=use_parakeet
+                        )
             else:
                 from .speech_recognition_live import run_live_recognition
                 run_live_recognition(enable_chatgpt=use_chatgpt)

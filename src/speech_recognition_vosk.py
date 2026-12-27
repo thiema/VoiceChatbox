@@ -282,7 +282,8 @@ class LiveVoskRecognition:
                  vad_use_webrtcvad: bool = True,
                  vad_webrtcvad_mode: int = 1,
                  vad_webrtcvad_frame_ms: int = 30,
-                 vad_speech_ratio: float = 0.2):
+                 vad_speech_ratio: float = 0.2,
+                 parakeet=None):
         """
         Initialisiere Live-Vosk-Spracherkennung.
         
@@ -293,6 +294,8 @@ class LiveVoskRecognition:
             enable_audio_processing: HPF + RMS-AGC aktivieren
             enable_semantic: Semantische Satzerkennung aktivieren
             language: Sprache für semantische Analyse
+            parakeet: optional ParakeetRecognizer; transcribes questions while
+                listening (Vosk keeps command grammar in pause + live partials)
         """
         self.debug_logs = debug_logs
         self.audio_output_device = audio_output_device
@@ -378,6 +381,9 @@ class LiveVoskRecognition:
         self._audio_q: queue.Queue | None = None
         self._capture_sr = self.samplerate
         self._resampler = None
+        self.parakeet = parakeet
+        self._utt_use_parakeet = False
+        self._utt_audio: list[np.ndarray] = []
         self._input_stream = None
         self._utt_rec = None
         self._utt_accepted: list[str] = []
@@ -1131,6 +1137,9 @@ class LiveVoskRecognition:
             ]
             self._debug(f"utt: command-grammar ({len(grammar)} phrases)")
         self._utt_rec = self.vosk.create_stream_recognizer(grammar=grammar)
+        # Questions go to Parakeet; commands in pause stay on the Vosk grammar.
+        self._utt_use_parakeet = self.parakeet is not None and self.listening_active
+        self._utt_audio = []
         self._utt_accepted = []
         self._utt_samples = 0
         self._silence_sec = 0.0
@@ -1162,6 +1171,8 @@ class LiveVoskRecognition:
         accepted, partial = self.vosk.feed_stream(
             self._utt_rec, audio, want_partial=want_partial
         )
+        if self._utt_use_parakeet:
+            self._utt_audio.append(audio.astype(np.int16, copy=True))
         self._utt_samples += len(frame)
         if accepted:
             self._utt_accepted.append(accepted)
@@ -1182,8 +1193,12 @@ class LiveVoskRecognition:
         text = re.sub(r"\s+", " ", " ".join(parts)).strip()
         utt_sec = self._utt_samples / float(self.samplerate)
         self._debug(f"utt: end sec={utt_sec:.2f} text='{text}'")
+        utt_audio = self._utt_audio
+        use_parakeet = self._utt_use_parakeet
         self._utt_rec = None
         self._utt_accepted = []
+        self._utt_audio = []
+        self._utt_use_parakeet = False
         self._utt_samples = 0
         self._speech_active = False
         self._silence_sec = 0.0
@@ -1191,6 +1206,15 @@ class LiveVoskRecognition:
         if utt_sec < self._min_utt_sec:
             self._debug("utt: skipped (too short)")
             return
+        if use_parakeet and utt_audio:
+            try:
+                p_text = self.parakeet.transcribe(np.concatenate(utt_audio), self.samplerate)
+            except Exception as e:
+                print(f"Parakeet-Fehler: {e} (nutze Vosk-Text)")
+                p_text = ""
+            if p_text:
+                self._debug(f"utt: parakeet='{p_text}' vosk='{text}'")
+                text = p_text
         if text:
             self._handle_recognized_text(text)
 
@@ -1272,7 +1296,8 @@ class LiveVoskRecognition:
         except Exception as e:
             print(f"Beep-Fehler: {e}")
 
-        print("Live-Spracherkennung (Vosk, lokal, streaming) gestartet. Strg+C zum Beenden.")
+        engine = "Vosk + Parakeet" if self.parakeet else "Vosk"
+        print(f"Live-Spracherkennung ({engine}, lokal, streaming) gestartet. Strg+C zum Beenden.")
         print("Sprich jetzt...")
 
         blocksize = max(1, int(self._capture_sr * (self.vad_webrtcvad_frame_ms / 1000.0)))
@@ -1324,7 +1349,9 @@ class LiveVoskRecognition:
 
                 # Stay near realtime: if behind, drop old blocks (prevents 40s+ stuck utts)
                 if self._utt_rec is None:
-                    self._drop_audio_backlog(keep_blocks=6)
+                    # Parakeet decodes synchronously (~1 s); keep that much so a
+                    # follow-up question that starts meanwhile is not cut off.
+                    self._drop_audio_backlog(keep_blocks=34 if self.parakeet else 6)
                 else:
                     # During utterance keep a bit more context, but never > ~0.6s backlog
                     self._drop_audio_backlog(keep_blocks=20)
@@ -1381,7 +1408,11 @@ class LiveVoskRecognition:
         print("Spracherkennung gestoppt.")
 
 
-def run_live_vosk_recognition(model_path: Optional[str] = None, enable_chatgpt: bool = False):
+def run_live_vosk_recognition(
+    model_path: Optional[str] = None,
+    enable_chatgpt: bool = False,
+    use_parakeet: Optional[bool] = None,
+):
     """Hauptfunktion für Live-Spracherkennung mit Vosk."""
     import os
     import time
@@ -1431,6 +1462,23 @@ def run_live_vosk_recognition(model_path: Optional[str] = None, enable_chatgpt: 
         )
         chat_assistant = ChatAssistant(**kwargs)
 
+    # Parakeet (optional): transcribes questions; Vosk stays for commands + partials
+    parakeet = None
+    if use_parakeet is None:
+        use_parakeet = settings.use_parakeet
+    if use_parakeet:
+        from .parakeet_stt import ParakeetRecognizer
+
+        try:
+            parakeet = ParakeetRecognizer(
+                settings.parakeet_model_dir,
+                num_threads=settings.parakeet_num_threads,
+                debug=settings.debug_logs,
+            )
+        except Exception as e:
+            print(f"Parakeet nicht verfügbar ({e}). Fortfahren nur mit Vosk.")
+            parakeet = None
+
     # Live-Spracherkennung starten
     recognizer = LiveVoskRecognition(
         model_path=model_path,
@@ -1465,6 +1513,7 @@ def run_live_vosk_recognition(model_path: Optional[str] = None, enable_chatgpt: 
         vad_webrtcvad_frame_ms=settings.vad_webrtcvad_frame_ms,
         vad_speech_ratio=settings.vad_speech_ratio,
         ready_hold_sec=settings.ready_hold_sec,
+        parakeet=parakeet,
     )
 
     if chat_assistant and hasattr(chat_assistant, "set_on_tts_done"):

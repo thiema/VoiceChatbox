@@ -79,6 +79,9 @@ class Settings:
     whisper_cpp_temperature: float
     whisper_cpp_extra_args: str | None
     play_input_before_stt: bool
+    use_parakeet: bool
+    parakeet_model_dir: str
+    parakeet_num_threads: int
 
 def _is_placeholder_key(key: str) -> bool:
     return not key or key == "PASTE_YOUR_KEY_HERE" or "dein-api-key" in key
@@ -215,4 +218,7 @@ def load_settings() -> Settings:
         whisper_cpp_temperature=whisper_cpp_temperature,
         whisper_cpp_extra_args=whisper_cpp_extra_args,
         play_input_before_stt=play_input_before_stt,
+        use_parakeet=_get_bool("USE_PARAKEET", False),
+        parakeet_model_dir=os.getenv("PARAKEET_MODEL_DIR") or "models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+        parakeet_num_threads=int(os.getenv("PARAKEET_NUM_THREADS", "4")),
     )
