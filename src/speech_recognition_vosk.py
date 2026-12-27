@@ -1284,7 +1284,8 @@ class LiveVoskRecognition:
             print(
                 f"[DEBUG {time.strftime('%H:%M:%S')}] mic: blocks/s={self._blocks_received / elapsed:.0f} "
                 f"pegel={level_db:.0f} dBFS spitze={self._dbfs(self._stats_peak):.0f} dBFS "
-                f"rauschen={self._dbfs(self._noise_floor):.0f} dBFS sprache={speech_pct:.0f}% "
+                + (f"rauschen={self._dbfs(self._noise_floor):.0f} dBFS " if not self._webrtcvad else "")
+                + f"sprache={speech_pct:.0f}% "
                 f"zustand={state} äußerung={utt} overflows={self._overflow_count} "
                 f"vad={'webrtc' if self._webrtcvad else 'rms'}",
                 flush=True,
@@ -1390,6 +1391,9 @@ class LiveVoskRecognition:
                 dtype="int16",
                 device=self.vosk.device_id,
                 blocksize=blocksize,
+                # Larger host buffer: tolerates short stalls (TTS, OLED, model work)
+                # without "input overflow"; adds latency irrelevant for VAD.
+                latency="high",
                 callback=self._audio_callback,
             )
             self._input_stream.start()
@@ -1563,8 +1567,10 @@ def run_live_vosk_recognition(
                 debug=settings.debug_logs,
             )
         except Exception as e:
-            print(f"Parakeet nicht verfügbar ({e}). Fortfahren nur mit Vosk.")
+            status.report("WARNUNG", f"Parakeet nicht geladen ({e}) – nur Vosk")
             parakeet = None
+    else:
+        status.report("INFO", "Parakeet aus (--parakeet / USE_PARAKEET) – Fragen per Vosk")
 
     # Live-Spracherkennung starten
     recognizer = LiveVoskRecognition(

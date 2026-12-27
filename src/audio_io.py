@@ -264,6 +264,40 @@ def select_output_device(device_spec: str | int | None, announce: bool = True) -
             pass
     return device_id
 
+_OUTPUT_DTYPES = ("int16", "int32", "float32")
+
+
+def _pick_output_format(
+    device_id: int | None,
+    samplerate: int,
+    channels: int,
+    dev_info: dict | None = None,
+) -> tuple[int, str]:
+    """Return (samplerate, dtype) the output device accepts; prefers the source rate and int16."""
+    default_sr = int((dev_info or {}).get("default_samplerate") or 48000)
+    rates: list[int] = []
+    for sr in (samplerate, default_sr, 48000, 44100):
+        if sr and sr not in rates:
+            rates.append(sr)
+    for sr in rates:
+        for dtype in _OUTPUT_DTYPES:
+            try:
+                sd.check_output_settings(device=device_id, samplerate=sr, channels=channels, dtype=dtype)
+                return sr, dtype
+            except sd.PortAudioError:
+                continue
+    # Nothing confirmed; let OutputStream report the real error.
+    return default_sr, "int16"
+
+
+def _convert_int16(audio: np.ndarray, dtype: str) -> np.ndarray:
+    if dtype == "int16":
+        return audio
+    if dtype == "int32":
+        return audio.astype(np.int32) << 16
+    return audio.astype(np.float32) / 32768.0
+
+
 def play_wav_bytes(wav_bytes: bytes, device: str | int | None = None, announce: bool = True) -> None:
     """Play WAV audio bytes via the selected output device."""
     if not wav_bytes:
@@ -294,35 +328,13 @@ def play_wav_bytes(wav_bytes: bytes, device: str | int | None = None, announce: 
     if dev_info and channels == 1 and dev_info.get("max_output_channels", 0) >= 2:
         target_channels = 2
 
-    # If the device rejects the sample rate, resample to a supported rate.
-    target_sr = samplerate
-    try:
-        sd.check_output_settings(
-            device=device_id,
-            samplerate=target_sr,
-            channels=target_channels,
-            dtype="int16",
-        )
-    except sd.PortAudioError:
-        default_sr = int((dev_info or {}).get("default_samplerate") or 48000)
-        for sr in (default_sr, 48000, 44100):
-            try:
-                sd.check_output_settings(
-                    device=device_id,
-                    samplerate=sr,
-                    channels=target_channels,
-                    dtype="int16",
-                )
-                target_sr = sr
-                break
-            except sd.PortAudioError:
-                continue
-        else:
-            target_sr = default_sr
+    # Some devices (e.g. I2S DACs addressed as hw:) reject int16 or the
+    # TTS sample rate; pick a supported rate/format and convert.
+    target_sr, out_dtype = _pick_output_format(device_id, samplerate, target_channels, dev_info)
 
     if target_sr != samplerate and audio.size > 0:
         # Resample using polyphase filtering for quality.
-        audio = resample_poly(audio, target_sr, samplerate, axis=0).astype(np.int16)
+        audio = np.clip(resample_poly(audio, target_sr, samplerate, axis=0), -32768, 32767).astype(np.int16)
 
     if target_channels == 2 and channels == 1 and audio.size > 0:
         audio = np.column_stack([audio, audio])
@@ -343,12 +355,14 @@ def play_wav_bytes(wav_bytes: bytes, device: str | int | None = None, announce: 
             else:
                 audio = np.concatenate([audio, np.zeros((pad_frames, audio.shape[1]), dtype=np.int16)], axis=0)
 
+    audio = _convert_int16(audio, out_dtype)
+
     # Use a dedicated OutputStream to avoid PortAudio crashes on stop/play.
     stream = sd.OutputStream(
         device=device_id,
         samplerate=target_sr,
         channels=target_channels,
-        dtype="int16",
+        dtype=out_dtype,
     )
     _playback_active.set()
     try:

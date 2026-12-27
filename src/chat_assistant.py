@@ -151,7 +151,11 @@ class ChatAssistant:
         answered = False
         try:
             if self.echo_input_before_chat:
-                self._echo_input(text)
+                try:
+                    self._echo_input(text)
+                except Exception as e:
+                    # The echo is a courtesy; never let it cancel the request.
+                    print(f"Echo-Fehler: {e}")
             system_prompt = (system_prompt_override or self.system_prompt).strip() or self.system_prompt
             messages = self._build_messages(text, system_prompt, use_context)
             if self.announce_chat_request:
