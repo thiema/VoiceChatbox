@@ -26,6 +26,7 @@ def audio_io(monkeypatch):
 
     fake_sd.check_output_settings = check_output_settings
     monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    monkeypatch.setenv("OUTPUT_DEVICE_RETRY_SEC", "0")  # no hot-plug wait for missing devices
     spec = importlib.util.spec_from_file_location("audio_io_real", ROOT / "src" / "audio_io.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -57,3 +58,69 @@ def test_convert_keeps_full_scale(audio_io):
     assert mod._convert_int16(a, "int32").tolist() == [-(2**31), 0, 32767 << 16]
     f = mod._convert_int16(a, "float32")
     assert f.dtype == np.float32 and f[0] == -1.0 and abs(f[2] - 1.0) < 1e-4
+
+
+def _devices(sd, devs):
+    sd.query_devices = lambda device=None, kind=None: devs if device is None else devs[device]
+
+
+def test_hdmi_raw_device_is_skipped_for_converting_default(audio_io):
+    mod, sd = audio_io
+    _devices(sd, [
+        {"name": "vc4-hdmi-0: MAI PCM i2s-hifi-0 (hw:0,0)", "max_output_channels": 2, "max_input_channels": 0, "default_samplerate": 48000},
+        {"name": "USB PnP Sound Device: Audio (hw:2,0)", "max_output_channels": 0, "max_input_channels": 1, "default_samplerate": 44100},
+        {"name": "default", "max_output_channels": 32, "max_input_channels": 32, "default_samplerate": 44100},
+    ])
+    # Only "default" (ALSA plug) accepts a format; raw HDMI accepts none.
+    sd.check_output_settings = lambda device=None, samplerate=None, channels=None, dtype=None: (
+        None if device == 2 else (_ for _ in ()).throw(sd.PortAudioError("Sample format not supported"))
+    )
+    mod.forget_output_selection()
+    assert mod.select_output_device("Logitech USB Headset", announce=False) == 2
+    # Configured but unusable device is replaced as well
+    mod.forget_output_selection()
+    assert mod.select_output_device("vc4-hdmi-0", announce=False) == 2
+
+
+def test_selection_is_cached(audio_io, monkeypatch):
+    mod, sd = audio_io
+    _devices(sd, [{"name": "default", "max_output_channels": 2, "max_input_channels": 0, "default_samplerate": 48000}])
+    calls = []
+    sd.check_output_settings = lambda **k: calls.append(k)
+    mod.forget_output_selection()
+    assert mod.select_output_device("default", announce=False) == 0
+    n = len(calls)
+    assert mod.select_output_device("default", announce=False) == 0
+    assert len(calls) == n
+
+
+PI5_DEVICES = [
+    {"name": "vc4-hdmi-0: MAI PCM i2s-hifi-0 (hw:0,0)", "max_output_channels": 2, "max_input_channels": 0, "default_samplerate": 44100},
+    {"name": "vc4-hdmi-1: MAI PCM i2s-hifi-0 (hw:1,0)", "max_output_channels": 2, "max_input_channels": 0, "default_samplerate": 44100},
+    {"name": "USB PnP Sound Device: Audio (hw:2,0)", "max_output_channels": 0, "max_input_channels": 1, "default_samplerate": 44100},
+    {"name": "snd_rpi_hifiberry_dac: HifiBerry DAC HiFi pcm5102a-hifi-0 (hw:3,0)", "max_output_channels": 2, "max_input_channels": 0, "default_samplerate": 44100},
+]
+
+
+def test_alsa_card_ids_resolve(audio_io):
+    mod, sd = audio_io
+    _devices(sd, PI5_DEVICES)
+    assert mod._resolve_device_id("vc4hdmi0") == 0
+    assert mod._resolve_device_id("sndrpihifiberry") == 3
+    assert mod._resolve_device_id("hifiberry") == 3
+
+
+def test_hdmi_spec_falls_back_to_hifiberry(audio_io):
+    mod, sd = audio_io
+    _devices(sd, PI5_DEVICES)
+    sd.supported = {(44100, "int16"), (48000, "int16")}
+    real_check = sd.check_output_settings
+
+    def check(device=None, samplerate=None, channels=None, dtype=None):
+        if device in (0, 1):  # raw HDMI: IEC958 only
+            raise sd.PortAudioError("Sample format not supported")
+        return real_check(device=device, samplerate=samplerate, channels=channels, dtype=dtype)
+
+    sd.check_output_settings = check
+    mod.forget_output_selection()
+    assert mod.select_output_device("vc4hdmi0", announce=False) == 3

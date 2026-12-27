@@ -157,6 +157,17 @@ def _resolve_device_id(device_spec: str | int | None) -> int | None:
         name = device.get('name', '').lower()
         if all(token in name for token in tokens_lower):
             return i
+    # Second pass ignoring punctuation, so ALSA card ids from `aplay -l`
+    # ("vc4hdmi0", "sndrpihifiberry") match PortAudio names ("vc4-hdmi-0: ...").
+    def _compact(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+    tokens_compact = [_compact(t) for t in tokens_lower if _compact(t)]
+    if tokens_compact:
+        for i, device in enumerate(devices):
+            name = _compact(device.get('name', ''))
+            if all(token in name for token in tokens_compact):
+                return i
     
     # Not found, return None (caller may fallback)
     return None
@@ -218,11 +229,68 @@ def select_input_device(device_spec: str | int | None, announce: bool = True) ->
             pass
     return device_id
 
+# Devices whose ALSA plugin converts formats itself; preferred as fallback.
+_CONVERTING_OUTPUTS = ("pipewire", "pulse", "default", "sysdefault", "plughw", "hdmi")
+_output_selection_cache: dict[str, int] = {}
+
+
+def _output_device_usable(device_id: int) -> bool:
+    """True if PortAudio can open the device with any supported format.
+
+    Raw HDMI devices on the Pi (vc4-hdmi, hw:X,Y) only take IEC958 frames and
+    fail here; so do devices that are busy or gone.
+    """
+    try:
+        info = sd.query_devices(device_id)
+    except Exception:
+        return False
+    max_ch = int(info.get("max_output_channels", 0) or 0)
+    if max_ch <= 0:
+        return False
+    channels = 2 if max_ch >= 2 else 1
+    default_sr = int(info.get("default_samplerate") or 48000)
+    for sr in dict.fromkeys((default_sr, 48000, 44100)):
+        for dtype in _OUTPUT_DTYPES:
+            try:
+                sd.check_output_settings(device=device_id, samplerate=sr, channels=channels, dtype=dtype)
+                return True
+            except sd.PortAudioError:
+                continue
+    return False
+
+
+def _usable_output_fallback(exclude: int | None = None) -> int | None:
+    """First usable output device, converting ALSA devices (default, pipewire, ...) first."""
+    devices = [(i, d) for i, d in _get_output_devices() if i != exclude]
+
+    def rank(item: tuple[int, dict]) -> int:
+        name = str(item[1].get("name", "")).lower()
+        for pos, prefix in enumerate(_CONVERTING_OUTPUTS):
+            if name.startswith(prefix):
+                return pos
+        return len(_CONVERTING_OUTPUTS)
+
+    for device_id, _ in sorted(devices, key=rank):
+        if _output_device_usable(device_id):
+            return device_id
+    return None
+
+
+def forget_output_selection() -> None:
+    """Drop cached device choices (e.g. after a playback error or hot-plug)."""
+    _output_selection_cache.clear()
+
+
 def select_output_device(device_spec: str | int | None, announce: bool = True) -> int | None:
     """Select output device; optionally announce list and selection.
 
-    Falls back to first available output device if spec not found.
+    Falls back to the first *usable* output device if the spec is not found
+    or cannot be opened with any sample format. The choice is cached per
+    spec, so the (noisy) ALSA format probing runs only once.
     """
+    cache_key = repr(device_spec)
+    if cache_key in _output_selection_cache:
+        return _output_selection_cache[cache_key]
     if announce:
         _print_output_devices()
     device_id = _resolve_device_id(device_spec)
@@ -234,35 +302,42 @@ def select_output_device(device_spec: str | int | None, announce: bool = True) -
             while time.time() < deadline and device_id is None:
                 time.sleep(retry_interval)
                 device_id = _resolve_device_id(device_spec)
-    if device_id is not None:
-        try:
-            dev_info = sd.query_devices(device_id)
-            if dev_info.get("max_output_channels", 0) <= 0:
-                device_id = None
-        except Exception:
-            device_id = None
+    reason = None
     if device_id is None:
-        output_devices = _get_output_devices()
-        if output_devices:
-            fallback_id, _ = output_devices[0]
-            if announce and device_spec:
+        reason = "nicht gefunden" if device_spec else None
+    elif not _output_device_usable(device_id):
+        reason = "kein unterstütztes Sample-Format (z. B. HDMI-Rohgerät hw:X,Y)"
+    if reason is not None or device_id is None:
+        rejected = device_id
+        device_id = _usable_output_fallback(exclude=rejected)
+        if device_id is not None:
+            try:
+                fb_name = sd.query_devices(device_id).get("name", "?")
+            except Exception:
+                fb_name = "?"
+            if reason:
                 print(
-                    f"⚠️  Ausgabegerät '{device_spec}' nicht gefunden. "
-                    f"Fallback auf erstes verfügbares Gerät (ID: {fallback_id}).",
-                    file=sys.stderr
+                    f"⚠️  Ausgabegerät '{device_spec}' {reason}. "
+                    f"Nutze stattdessen '{fb_name}' (ID: {device_id}). "
+                    f"AUDIO_OUTPUT_DEVICE in .env anpassen.",
+                    file=sys.stderr,
                 )
-            play_error_tone(device=fallback_id)
-            device_id = fallback_id
-        elif announce:
-            print("❌ Kein Ausgabegerät gefunden.", file=sys.stderr)
-            play_error_tone(device=None)
+        else:
+            print(
+                f"❌ Kein nutzbares Ausgabegerät gefunden (gesucht: '{device_spec}'). "
+                "Geräte anzeigen: python -m src.audio_test --list",
+                file=sys.stderr,
+            )
     if announce and device_id is not None:
         try:
             dev_info = sd.query_devices(device_id)
             print(f"Verwendetes Output-Gerät: {dev_info['name']} (ID: {device_id})", file=sys.stderr)
         except Exception:
             pass
+    if device_id is not None:
+        _output_selection_cache[cache_key] = device_id
     return device_id
+
 
 _OUTPUT_DTYPES = ("int16", "int32", "float32")
 
@@ -358,12 +433,16 @@ def play_wav_bytes(wav_bytes: bytes, device: str | int | None = None, announce: 
     audio = _convert_int16(audio, out_dtype)
 
     # Use a dedicated OutputStream to avoid PortAudio crashes on stop/play.
-    stream = sd.OutputStream(
-        device=device_id,
-        samplerate=target_sr,
-        channels=target_channels,
-        dtype=out_dtype,
-    )
+    try:
+        stream = sd.OutputStream(
+            device=device_id,
+            samplerate=target_sr,
+            channels=target_channels,
+            dtype=out_dtype,
+        )
+    except sd.PortAudioError:
+        forget_output_selection()  # re-probe devices on the next playback
+        raise
     _playback_active.set()
     try:
         stream.start()
