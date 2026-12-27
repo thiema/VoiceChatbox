@@ -335,10 +335,10 @@ Um ein neues Modell zu verwenden:
 
 ## 8. Performance-Tipps
 
-### Für Raspberry Pi 5 (8 GB)
+### Für Raspberry Pi 5 (16 GB)
 
 - ✅ **Kleines Modell** (`vosk-model-de-0.22`) läuft flüssig
-- ✅ **Großes Modell** (`vosk-model-de-0.6-900k`) funktioniert, aber langsamer
+- ✅ **Großes Modell** (`vosk-model-de-0.6-900k`, ~2 GB RAM) passt problemlos in den Speicher und ist die empfohlene Wahl; es ist genauer, aber langsamer
 - ✅ **Chunk-Dauer:** 2 Sekunden ist ein guter Kompromiss
 
 ### Optimierung

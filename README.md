@@ -1,6 +1,6 @@
 # Raspberry Pi KI-Chatbox (Sprachassistent)
 
-DIY-Sprachassistent / KI-Chatbox auf Basis eines **Raspberry Pi 5 (8 GB)** mit **ReSpeaker XVF3800 4‑Mic Array (USB)**.
+DIY-Sprachassistent / KI-Chatbox auf Basis eines **Raspberry Pi 5 (16 GB)** mit **ReSpeaker XVF3800 4‑Mic Array (USB)**.
 Das System arbeitet sprachbasiert (Sprache rein, Sprache raus) und nutzt Cloud‑KI‑Dienste (z. B. OpenAI/ChatGPT).
 Ein externer Monitor ist nicht erforderlich.
 
@@ -14,32 +14,37 @@ Ein externer Monitor ist nicht erforderlich.
 - Sprachaufnahme → Speech‑to‑Text (Cloud, z. B. Whisper via OpenAI)
 - Chat‑Antwort (Cloud‑LLM, z. B. OpenAI Chat Completions)
 - Sprachausgabe (TTS, Cloud – OpenAI TTS)
-- Statusanzeige per **RGB‑LED (WS2812/NeoPixel)** und optional **OLED (I2C)**
+- Statusanzeige per **3 LEDs (Rot/Gelb/Grün)** und optional **OLED (I2C, SH1106/SSD1306)**
 
 ---
 
 ## Projektstruktur
 
 ```
-raspi-ai-chatbox-de/
+VoiceChatbox/
 ├── README.md
 ├── requirements.txt
 ├── .env.example
 ├── src/
-│   ├── main.py
-│   ├── audio_io.py
-│   ├── audio_test.py
-│   ├── led_status.py
-│   ├── gpio_inputs.py
-│   └── config.py
+│   ├── main.py                          # CLI-Einstieg, Modusauswahl
+│   ├── config.py                        # Settings aus .env
+│   ├── speech_recognition_vosk.py       # Live-Erkennung Vosk (Standardbetrieb)
+│   ├── speech_recognition_live.py       # Live-Erkennung OpenAI/whisper.cpp
+│   ├── speech_recognition_ptt.py        # Push-to-Talk
+│   ├── speech_recognition_multilang.py  # Vosk DE+EN
+│   ├── smart_multilang.py               # Vosk DE primär, EN für Lehnwörter
+│   ├── voice_commands.py                # Wake-/Stopp-Befehle
+│   ├── chat_assistant.py                # ChatGPT + TTS + Verlauf
+│   ├── sentence_detection.py            # Satzerkennung, Chat-Filter
+│   ├── context_correction.py            # Kontext-Wortkorrektur
+│   ├── audio_io.py, resample.py         # Audio-Ein/Ausgabe, Resampling
+│   ├── led_status.py, gpio_inputs.py, oled_display.py
+│   └── *_test.py                        # Hardware-Tests
+├── tests/                               # pytest (ohne Hardware)
 ├── docs/
-│   ├── hardware.md
-│   ├── wiring.md
-│   ├── software.md
-│   ├── gpio-mapping.md
-│   └── troubleshooting.md
 └── scripts/
     ├── install.sh
+    ├── validate_stt_pipeline.py
     └── chatbox.service
 ```
 
@@ -51,7 +56,7 @@ raspi-ai-chatbox-de/
 2. Repo klonen
 3. Installation:
    ```bash
-   cd raspi-ai-chatbox-de
+   cd VoiceChatbox
    bash scripts/install.sh
    ```
 4. Konfiguration:
@@ -88,6 +93,13 @@ python -m src.main --live-recognition --ptt --vosk --multilang  # Push-to-Talk m
 
 Siehe **docs/multilang-setup.md** für Setup-Anleitung (Standard-Mehrsprachig).
 Siehe **docs/smart-multilang.md** für intelligente mehrsprachige Erkennung (DE primär, EN nur für bestimmte Wörter).
+
+**Tests (ohne Hardware):**
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
+python -m pyflakes src
+```
 
 **Taster-Test (GPIO17, Pin 11):**
 ```bash

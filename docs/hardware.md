@@ -2,7 +2,7 @@
 
 ## Zentrale Komponenten
 
-- **Raspberry Pi 5 (8 GB RAM)**
+- **Raspberry Pi 5 (16 GB RAM)**
 - **Netzteil:** USB‑C, 5V / 5A (offiziell empfohlen)
 - **Mikrofon-Array:** ReSpeaker **XMOS XVF3800** (USB, 4‑Mic, DSP)
 

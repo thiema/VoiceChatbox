@@ -45,6 +45,7 @@ class Settings:
     debug_logs: bool
     chat_system_prompt_new: str
     chat_system_prompt_context: str
+    chat_context_max_messages: int
     echo_input_before_chat: bool
     echo_input_local_tts: bool
     enable_audio_processing: bool
@@ -79,10 +80,17 @@ class Settings:
     whisper_cpp_extra_args: str | None
     play_input_before_stt: bool
 
+def _is_placeholder_key(key: str) -> bool:
+    return not key or key == "PASTE_YOUR_KEY_HERE" or "dein-api-key" in key
+
+def require_openai_key(settings: "Settings") -> str:
+    """Return the OpenAI key or fail; only modes that call OpenAI need it."""
+    if _is_placeholder_key(settings.openai_api_key):
+        raise RuntimeError("OPENAI_API_KEY fehlt. Bitte in .env setzen.")
+    return settings.openai_api_key
+
 def load_settings() -> Settings:
     key = os.getenv("OPENAI_API_KEY", "").strip()
-    if not key or key == "PASTE_YOUR_KEY_HERE":
-        raise RuntimeError("OPENAI_API_KEY fehlt. Bitte in .env setzen.")
 
     wake_phrases = [p.strip().lower() for p in os.getenv("WAKE_PHRASES", "ok google,okay google,hey google,start").split(",") if p.strip()]
     context_phrases = [p.strip().lower() for p in os.getenv(
@@ -96,7 +104,7 @@ def load_settings() -> Settings:
     chat_ignore_after_tts_sec = float(os.getenv("CHAT_IGNORE_AFTER_TTS_SEC", "2.0"))
     auto_pause_after_sec = float(os.getenv("AUTO_PAUSE_AFTER_SEC", "10"))
     debug_logs = _get_bool("DEBUG_LOGS", False)
-    echo_input_before_chat = _get_bool("ECHO_INPUT_BEFORE_CHAT", True)
+    echo_input_before_chat = _get_bool("ECHO_INPUT_BEFORE_CHAT", False)
     echo_input_local_tts = _get_bool("ECHO_INPUT_LOCAL_TTS", True)
     enable_audio_processing = _get_bool("ENABLE_AUDIO_PROCESSING", True)
     vad_rms_threshold = float(os.getenv("VAD_RMS_THRESHOLD", "0.01"))
@@ -129,6 +137,7 @@ def load_settings() -> Settings:
     whisper_cpp_temperature = float(os.getenv("WHISPER_CPP_TEMPERATURE", "0.0"))
     whisper_cpp_extra_args = os.getenv("WHISPER_CPP_EXTRA_ARGS") or None
     play_input_before_stt = _get_bool("PLAY_INPUT_BEFORE_STT", False)
+    chat_context_max_messages = int(os.getenv("CHAT_CONTEXT_MAX_MESSAGES", "8"))
     chat_system_prompt_new = os.getenv(
         "CHAT_SYSTEM_PROMPT_NEW",
         "Du behandelst jede Eingabe als eigenständige, neue Frage. "
@@ -172,6 +181,7 @@ def load_settings() -> Settings:
         debug_logs=debug_logs,
         chat_system_prompt_new=chat_system_prompt_new,
         chat_system_prompt_context=chat_system_prompt_context,
+        chat_context_max_messages=chat_context_max_messages,
         echo_input_before_chat=echo_input_before_chat,
         echo_input_local_tts=echo_input_local_tts,
         enable_audio_processing=enable_audio_processing,

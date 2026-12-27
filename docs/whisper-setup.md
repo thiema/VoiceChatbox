@@ -381,7 +381,7 @@ python -m src.main --live-recognition --vosk
 
 ## 10. Performance-Tipps
 
-### Für Raspberry Pi 5 (8 GB)
+### Für Raspberry Pi 5 (16 GB)
 
 - ✅ **Whisper API** funktioniert gut, benötigt aber stabile Internet-Verbindung
 - ✅ **Latenz:** Typisch 1-3 Sekunden pro Erkennung

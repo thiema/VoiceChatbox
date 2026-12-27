@@ -8,7 +8,7 @@ import re
 from typing import Callable, Optional
 from openai import OpenAI
 
-from .config import load_settings
+from .config import load_settings, require_openai_key
 from .audio_io import record_while_pressed, _resolve_device_id, play_wav_bytes, play_status_listening
 from .oled_display import OledDisplay
 from .gpio_inputs import PushToTalk
@@ -309,7 +309,7 @@ class PTTLiveRecognition:
                                 send_text = corrected[len(prev_text):].strip() or text
                             else:
                                 send_text = corrected
-                        if self._last_chat_text != send_text:
+                        if send_text:
                             self._last_chat_text = send_text
                             if not self._confirm_and_send(send_text):
                                 self.chat_assistant.handle_text(send_text)
@@ -553,7 +553,7 @@ class PTTLiveVoskRecognition:
                                 send_text = corrected[len(prev_text):].strip() or text
                             else:
                                 send_text = corrected
-                        if self._last_chat_text != send_text:
+                        if send_text:
                             self._last_chat_text = send_text
                             if not self._confirm_and_send(send_text):
                                 self.chat_assistant.handle_text(send_text)
@@ -627,7 +627,7 @@ def run_ptt_live_recognition(use_vosk: bool = False, enable_chatgpt: bool = Fals
     # ChatGPT-Assistent (optional)
     chat_assistant = None
     if enable_chatgpt:
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=require_openai_key(settings))
         kwargs = dict(
             client=client,
             model_chat=settings.model_chat,
@@ -640,20 +640,10 @@ def run_ptt_live_recognition(use_vosk: bool = False, enable_chatgpt: bool = Fals
             history_path=settings.history_path,
             history_dir=settings.history_dir,
             history_max=settings.history_max,
+            context_system_prompt=settings.chat_system_prompt_context,
+            context_max_messages=settings.chat_context_max_messages,
         )
-        try:
-            chat_assistant = ChatAssistant(**kwargs)
-        except TypeError:
-            kwargs.pop("announce_chat_request", None)
-            kwargs.pop("echo_input_local_tts", None)
-            kwargs.pop("history_path", None)
-            kwargs.pop("history_dir", None)
-            kwargs.pop("history_max", None)
-            try:
-                chat_assistant = ChatAssistant(**kwargs)
-            except TypeError:
-                kwargs.pop("echo_input_before_chat", None)
-                chat_assistant = ChatAssistant(**kwargs)
+        chat_assistant = ChatAssistant(**kwargs)
 
     if use_vosk:
         # Prüfe, ob mehrsprachig verwendet werden soll
@@ -806,7 +796,7 @@ def run_ptt_live_recognition(use_vosk: bool = False, enable_chatgpt: bool = Fals
                                 print()
 
                                 # ChatGPT: erst nach Loslassen senden (einmal pro Aufnahme)
-                                if self.chat_assistant and self._last_chat_text != text:
+                                if self.chat_assistant and text:
                                     self._last_chat_text = text
                                     if not self._confirm_and_send(text):
                                         self.chat_assistant.handle_text(text)
@@ -860,7 +850,7 @@ def run_ptt_live_recognition(use_vosk: bool = False, enable_chatgpt: bool = Fals
             recognizer.start(oled=oled)
     else:
         # OpenAI (Cloud) oder whisper.cpp (lokal)
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = None if settings.use_whisper_cpp else OpenAI(api_key=require_openai_key(settings))
         transcribe_fn = None
         if settings.use_whisper_cpp:
             from .whisper_cpp import transcribe_wav_bytes

@@ -179,10 +179,10 @@ if fr_path:
 | 2 Modelle      | ~200 MB              | ~4 GB               |
 | 3 Modelle      | ~300 MB              | ~6 GB               |
 
-**Empfehlung für Raspberry Pi 5 (8 GB):**
+**Empfehlung für Raspberry Pi 5 (16 GB):**
 - ✅ 2-3 kleine Modelle (0.22)
-- ⚠️ 1-2 große Modelle (0.6)
-- ❌ Nicht mehr als 2 große Modelle
+- ✅ 2 große Modelle (0.6, DE + EN, ~4 GB) passen problemlos in den RAM
+- ⚠️ 3 große Modelle (~6 GB) passen auch, aber jede Äußerung läuft durch alle Modelle – begrenzend ist die Rechenzeit, nicht der Speicher
 
 ### Geschwindigkeit
 

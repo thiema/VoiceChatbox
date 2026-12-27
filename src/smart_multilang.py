@@ -19,6 +19,7 @@ from .audio_io import (
     record_audio_chunk,
 )
 from .chat_assistant import ChatAssistant
+from .voice_commands import WAKE_ALIASES, match_command
 from .sentence_detection import (
     SemanticSpeechRecognition,
     should_send_to_chatgpt,
@@ -482,11 +483,19 @@ class SmartMultiLanguageVoskRecognition:
         return self.prompt_context if self.context_mode else self.prompt_new
 
     def _on_tts_done(self, text: str) -> None:
-        self._last_tts_text = (text or "").strip().lower()
+        self._last_tts_text = self._normalize_command_text(text)
+        self._last_chat_text = None  # the same question may be asked again
         self._ignore_until = time.time() + self.chat_ignore_after_tts_sec
         self._last_activity_ts = time.time()
         self._force_ready_until = time.time() + self.ready_hold_sec
         self._set_listening(True, "Antwort fertig", context_mode=False, announce=False)
+
+    def _on_chat_failed(self, text: str) -> None:
+        """ChatGPT request failed: allow retrying the same question."""
+        self._last_chat_text = None
+        self._last_activity_ts = time.time()
+        self._force_ready_until = time.time() + self.ready_hold_sec
+        self._set_listening(True, "Anfrage fehlgeschlagen", announce=False)
 
     def _announce_chat_filter_block(self, reason: str | None) -> None:
         if not self.chat_assistant:
@@ -674,20 +683,19 @@ class SmartMultiLanguageVoskRecognition:
         self._silence_sec = 0.0
 
     def _check_commands(self, text: str) -> str | None:
-        norm = self._normalize_command_text(text)
-        padded = f" {norm} "
-        if self.debug_logs and norm:
-            print(f"[DEBUG] cmd: norm='{norm}'")
-            print(f"[DEBUG] cmd: wake={self.wake_phrases} context={self.context_phrases} stop={self.stop_phrases}")
-        if any(f" {phrase} " in padded for phrase in self.stop_phrases):
-            return "stop"
-        if any(f" {phrase} " in padded for phrase in self.context_phrases):
-            return "wake_context"
-        if any(f" {phrase} " in padded for phrase in self.wake_phrases):
-            return "wake"
-        if self.debug_logs and norm:
-            print("[DEBUG] cmd: no match")
-        return None
+        # Whole-utterance commands only; fuzzy matching only while paused.
+        fuzzy = not self.listening_active
+        cmd = match_command(
+            text,
+            self.stop_phrases,
+            self.context_phrases,
+            self.wake_phrases,
+            fuzzy=fuzzy,
+            wake_aliases=WAKE_ALIASES,
+        )
+        if self.debug_logs and text:
+            print(f"[DEBUG] cmd: norm='{self._normalize_command_text(text)}' fuzzy={fuzzy} -> {cmd}")
+        return cmd
 
     def _should_process_text(self, text: str) -> bool:
         if self._handle_history_command(text):
@@ -985,7 +993,7 @@ def run_smart_multilang_recognition(
 ):
     """Hauptfunktion für intelligente mehrsprachige Spracherkennung."""
     import time
-    from .config import load_settings
+    from .config import load_settings, require_openai_key
     
     settings = load_settings()
 
@@ -993,7 +1001,7 @@ def run_smart_multilang_recognition(
     chat_assistant = None
     if enable_chatgpt:
         from openai import OpenAI
-        client = OpenAI(api_key=settings.openai_api_key)
+        client = OpenAI(api_key=require_openai_key(settings))
         kwargs = dict(
             client=client,
             model_chat=settings.model_chat,
@@ -1006,20 +1014,10 @@ def run_smart_multilang_recognition(
             history_path=settings.history_path,
             history_dir=settings.history_dir,
             history_max=settings.history_max,
+            context_system_prompt=settings.chat_system_prompt_context,
+            context_max_messages=settings.chat_context_max_messages,
         )
-        try:
-            chat_assistant = ChatAssistant(**kwargs)
-        except TypeError:
-            kwargs.pop("announce_chat_request", None)
-            kwargs.pop("echo_input_local_tts", None)
-            kwargs.pop("history_path", None)
-            kwargs.pop("history_dir", None)
-            kwargs.pop("history_max", None)
-            try:
-                chat_assistant = ChatAssistant(**kwargs)
-            except TypeError:
-                kwargs.pop("echo_input_before_chat", None)
-                chat_assistant = ChatAssistant(**kwargs)
+        chat_assistant = ChatAssistant(**kwargs)
 
     # Initialisiere Erkennung
     recognizer = SmartMultiLanguageVoskRecognition(
@@ -1059,6 +1057,7 @@ def run_smart_multilang_recognition(
 
     if chat_assistant and hasattr(chat_assistant, "set_on_tts_done"):
         chat_assistant.set_on_tts_done(recognizer._on_tts_done)
+        chat_assistant.set_on_request_failed(recognizer._on_chat_failed)
     
     # OLED initialisieren
     oled = None

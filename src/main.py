@@ -4,7 +4,7 @@ import sys
 from time import sleep
 from openai import OpenAI
 
-from .config import load_settings
+from .config import load_settings, require_openai_key
 from . import __version__
 from .gpio_inputs import PushToTalk
 from .led_status import LedStatus, Status
@@ -28,16 +28,8 @@ def _tts_play(
     play_wav_bytes(speech.read(), device=output_device, announce=announce_output)
 
 def _stt_transcribe(client: OpenAI, model_stt: str, wav_bytes: bytes) -> str:
-    wav_path = _bytes_to_tempfile(wav_bytes, ".wav")
-    try:
-        with open(wav_path, "rb") as f_audio:
-            stt = client.audio.transcriptions.create(model=model_stt, file=f_audio)
-        return (stt.text or "").strip()
-    finally:
-        try:
-            os.remove(wav_path)
-        except OSError:
-            pass
+    stt = client.audio.transcriptions.create(model=model_stt, file=("audio.wav", wav_bytes))
+    return (stt.text or "").strip()
 
 def _make_transcribe_fn(settings, client: OpenAI):
     if settings.use_whisper_cpp:
@@ -264,7 +256,7 @@ def main():
         print("USE_GPIO=false – dieser Build nutzt GPIO für Kontakt/LEDs. Bitte USE_GPIO=true setzen.")
         return
 
-    client = OpenAI(api_key=settings.openai_api_key)
+    client = OpenAI(api_key=require_openai_key(settings))
     transcribe_fn = _make_transcribe_fn(settings, client)
 
     leds = LedStatus(settings.gpio_led_red, settings.gpio_led_yellow, settings.gpio_led_green, enabled=True)

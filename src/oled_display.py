@@ -5,7 +5,7 @@ import os
 import sys
 from dataclasses import dataclass
 from typing import Optional
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .utils_env import get_env_int, get_env_str
 
