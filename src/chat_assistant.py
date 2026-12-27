@@ -14,6 +14,7 @@ from typing import Optional, Callable, Deque, Tuple, List, Dict
 from openai import OpenAI
 
 from .audio_io import play_wav_bytes, play_status_waiting
+from . import status_monitor as status
 
 class ChatAssistant:
     """Send text to ChatGPT and play back the response with TTS."""
@@ -156,6 +157,7 @@ class ChatAssistant:
             if self.announce_chat_request:
                 mode = f"Kontext, {len(messages) - 2} Verlaufsnachrichten" if use_context else "neu"
                 print(f"ChatGPT-Anfrage ({mode}): {text}")
+            status.report("DENKE", text)
             play_status_waiting(device=self.audio_output_device)
             chat = self.client.chat.completions.create(
                 model=self.model_chat,
@@ -170,9 +172,10 @@ class ChatAssistant:
             self._append_history(text, answer, wav_bytes)
             self._save_history()
             answered = True
+            status.report("SPRECHE", answer)
             self._play_wav_bytes(wav_bytes, spoken_text=answer)
         except Exception as e:
-            print(f"ChatGPT-Fehler: {e}")
+            status.report("FEHLER", f"ChatGPT: {e}")
         finally:
             with self._lock:
                 self._inflight = False

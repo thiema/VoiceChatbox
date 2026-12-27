@@ -36,6 +36,7 @@ from .sentence_detection import (
 )
 from .chat_assistant import ChatAssistant
 from .voice_commands import WAKE_ALIASES, match_command
+from . import status_monitor as status
 
 
 class VoskSpeechRecognition:
@@ -383,6 +384,18 @@ class LiveVoskRecognition:
         self._resampler = None
         self.parakeet = parakeet
         self._utt_use_parakeet = False
+        # Mic diagnostics (heartbeat + "no audio" / "too quiet" warnings)
+        self._blocks_received = 0
+        self._last_block_ts = 0.0
+        self._stats_frames = 0
+        self._stats_speech = 0
+        self._stats_rms_sum = 0.0
+        self._stats_peak = 0.0
+        self._stats_since = time.time()
+        self._quiet_since: float | None = None
+        self._warned_no_audio = False
+        self._warned_quiet = False
+        self.heartbeat_sec = 5.0
         self._utt_audio: list[np.ndarray] = []
         self._input_stream = None
         self._utt_rec = None
@@ -576,9 +589,8 @@ class LiveVoskRecognition:
         return raw_recording, recording
     
     def _update_display(self, text: str) -> None:
-        """Aktualisiere OLED-Display mit Laufband-Text."""
-        if self.oled and self.oled.device:
-            self.oled.show_text_scroll(text)
+        """Aktualisiere OLED-Display (Statuszeile + Text)."""
+        status.show_text(text)
 
     def _set_listening(
         self,
@@ -597,7 +609,7 @@ class LiveVoskRecognition:
         self._paused_notice = not active
         self._status_text = status_text
         self._update_display(status_text)
-        print(f"STATUS: {status_text} ({reason})")
+        status.report("BEREIT" if active else "PAUSE", f"{reason}" + (" – mit Kontext" if active and self.context_mode else "") + ("" if active else f" – sag '{self.wake_phrases[0]}'"))
         if active:
             self._last_activity_ts = time.time()
             if announce:
@@ -889,7 +901,7 @@ class LiveVoskRecognition:
 
         if not self.listening_active:
             self._set_listening(False, "Warte auf Wake")
-            self._debug("listening inactive: skip")
+            status.report("IGNORIERT", f"'{text}' – Pause, erst '{self.wake_phrases[0]}' sagen")
             return
 
         if self._pending_prefix:
@@ -1045,6 +1057,8 @@ class LiveVoskRecognition:
                 f"stream status: {status} (overflows={self._overflow_count})",
                 2.0,
             )
+        self._blocks_received += 1
+        self._last_block_ts = time.time()
         if self._audio_q is None:
             return
         try:
@@ -1139,6 +1153,7 @@ class LiveVoskRecognition:
         self._utt_rec = self.vosk.create_stream_recognizer(grammar=grammar)
         # Questions go to Parakeet; commands in pause stay on the Vosk grammar.
         self._utt_use_parakeet = self.parakeet is not None and self.listening_active
+        status.report("AUFNAHME", "Frage – sprich weiter" if self.listening_active else "Befehl? (Pause)")
         self._utt_audio = []
         self._utt_accepted = []
         self._utt_samples = 0
@@ -1205,6 +1220,7 @@ class LiveVoskRecognition:
         self._last_partial = ""
         if utt_sec < self._min_utt_sec:
             self._debug("utt: skipped (too short)")
+            status.report("IGNORIERT", f"zu kurz ({utt_sec:.1f}s)")
             return
         if use_parakeet and utt_audio:
             try:
@@ -1216,7 +1232,69 @@ class LiveVoskRecognition:
                 self._debug(f"utt: parakeet='{p_text}' vosk='{text}'")
                 text = p_text
         if text:
+            status.report("ERKANNT", text)
             self._handle_recognized_text(text)
+        else:
+            status.report("NICHTS", f"{utt_sec:.1f}s Sprache, kein Text erkannt")
+
+    def _update_mic_stats(self, frame: np.ndarray, is_speech: bool) -> None:
+        if frame.size == 0:
+            return
+        x = frame.astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(x * x)))
+        self._stats_frames += 1
+        self._stats_speech += 1 if is_speech else 0
+        self._stats_rms_sum += rms
+        self._stats_peak = max(self._stats_peak, float(np.max(np.abs(x))))
+
+    @staticmethod
+    def _dbfs(value: float) -> float:
+        return 20.0 * np.log10(max(value, 1e-6))
+
+    def _mic_heartbeat(self) -> None:
+        """Periodic mic summary (debug) and warnings (always)."""
+        now = time.time()
+        # Stream delivers nothing (device gone / blocked): warn after 3 s
+        if self._input_stream is not None and self._last_block_ts and now - self._last_block_ts > 3.0:
+            if not self._warned_no_audio:
+                status.report("FEHLER", "Keine Audiodaten vom Mikrofon seit 3 s – AUDIO_INPUT_DEVICE prüfen")
+                self._warned_no_audio = True
+        elif self._warned_no_audio and self._last_block_ts and now - self._last_block_ts < 1.0:
+            status.report("INFO", "Mikrofon liefert wieder Audio")
+            self._warned_no_audio = False
+
+        elapsed = now - self._stats_since
+        if elapsed < self.heartbeat_sec or self._stats_frames == 0:
+            return
+        avg_rms = self._stats_rms_sum / self._stats_frames
+        speech_pct = 100.0 * self._stats_speech / self._stats_frames
+        level_db = self._dbfs(avg_rms)
+        # Practically silent input for 10 s: muted mic or wrong device
+        if level_db < -70.0:
+            self._quiet_since = self._quiet_since or self._stats_since
+            if not self._warned_quiet and now - self._quiet_since >= 10.0:
+                status.report("WARNUNG", f"Mikrofon fast stumm ({level_db:.0f} dBFS) – Gerät/Pegel prüfen")
+                self._warned_quiet = True
+        else:
+            self._quiet_since = None
+            self._warned_quiet = False
+        if self.debug_logs:
+            state = self._status_text or "?"
+            utt = f"ja ({self._utt_samples / float(self.samplerate):.1f}s)" if self._utt_rec is not None else "nein"
+            print(
+                f"[DEBUG {time.strftime('%H:%M:%S')}] mic: blocks/s={self._blocks_received / elapsed:.0f} "
+                f"pegel={level_db:.0f} dBFS spitze={self._dbfs(self._stats_peak):.0f} dBFS "
+                f"rauschen={self._dbfs(self._noise_floor):.0f} dBFS sprache={speech_pct:.0f}% "
+                f"zustand={state} äußerung={utt} overflows={self._overflow_count} "
+                f"vad={'webrtc' if self._webrtcvad else 'rms'}",
+                flush=True,
+            )
+        self._blocks_received = 0
+        self._stats_frames = 0
+        self._stats_speech = 0
+        self._stats_rms_sum = 0.0
+        self._stats_peak = 0.0
+        self._stats_since = now
 
     def _drain_audio_queue(self) -> None:
         if self._audio_q is None:
@@ -1234,6 +1312,7 @@ class LiveVoskRecognition:
 
         frame_sec = len(raw_frame) / float(self.samplerate)
         is_speech = self._detect_speech(raw_frame, threshold=0.005)
+        self._update_mic_stats(raw_frame, is_speech)
 
         if not is_speech:
             self._push_preroll(raw_frame)
@@ -1285,9 +1364,12 @@ class LiveVoskRecognition:
         self._log_input_device()
         self._capture_sr = self._resolve_capture_samplerate()
         self._debug(f"capture_sr={self._capture_sr} asr_sr={self.samplerate}")
-
-        if self.oled:
-            self.oled.show_listening()
+        try:
+            mic_name = sd.query_devices(self.vosk.device_id, "input").get("name", "?")
+        except Exception:
+            mic_name = str(self.vosk.device_id)
+        engine = "Vosk + Parakeet" if self.parakeet else "Vosk"
+        status.report("START", f"{engine}, Mikro: {mic_name} @ {self._capture_sr} Hz")
 
         self._set_listening(False, "Start")
         play_status_listening(device=self.audio_output_device)
@@ -1296,7 +1378,6 @@ class LiveVoskRecognition:
         except Exception as e:
             print(f"Beep-Fehler: {e}")
 
-        engine = "Vosk + Parakeet" if self.parakeet else "Vosk"
         print(f"Live-Spracherkennung ({engine}, lokal, streaming) gestartet. Strg+C zum Beenden.")
         print("Sprich jetzt...")
 
@@ -1313,11 +1394,14 @@ class LiveVoskRecognition:
             )
             self._input_stream.start()
         except Exception as e:
-            print(f"InputStream-Fehler ({e}); Fallback auf Chunk-Aufnahme.")
+            status.report("FEHLER", f"Mikrofon-Stream: {e} – Fallback auf Chunk-Aufnahme")
             self._input_stream = None
+        self._last_block_ts = time.time()
+        self._stats_since = time.time()
 
         try:
             while self.is_running:
+                self._mic_heartbeat()
                 if self.listening_active and self.auto_pause_after_sec > 0:
                     if self._force_ready_until and time.time() < self._force_ready_until:
                         pass
@@ -1440,6 +1524,9 @@ def run_live_vosk_recognition(
         print(f"OLED-Fehler: {e}. Fortfahren ohne Display.")
         oled = None
     
+    status.configure(oled=oled)
+    status.report("LADE", "Modelle werden geladen …")
+
     # ChatGPT-Assistent (optional)
     chat_assistant = None
     if enable_chatgpt:
@@ -1520,7 +1607,11 @@ def run_live_vosk_recognition(
         chat_assistant.set_on_tts_done(recognizer._on_tts_done)
         chat_assistant.set_on_request_failed(recognizer._on_chat_failed)
     
-    recognizer.start(oled=oled)
+    try:
+        recognizer.start(oled=oled)
+    except Exception as e:
+        status.report("FEHLER", f"Abbruch: {type(e).__name__}: {e}")
+        raise
 
 
 if __name__ == "__main__":

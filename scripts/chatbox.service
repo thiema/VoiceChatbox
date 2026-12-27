@@ -7,6 +7,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/home/mariano/VoiceChatbox
 EnvironmentFile=/home/mariano/VoiceChatbox/.env
+# Without this, Python buffers print() under systemd and the journal stays empty for a long time
+Environment=PYTHONUNBUFFERED=1
 # Vosk: wake/stop commands + live display; Parakeet: transcribes the questions
 ExecStart=/home/mariano/VoiceChatbox/.venv/bin/python -m src.main --live-recognition --vosk --parakeet --chatgpt
 Restart=on-failure

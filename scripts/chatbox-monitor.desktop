@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VoiceChatbox Status
+Comment=Statusfenster der VoiceChatbox
+# Copy to ~/.config/autostart/ to open on desktop login
+Exec=lxterminal --title="VoiceChatbox Status" --geometry=100x20 -e /home/mariano/VoiceChatbox/scripts/chatbox-monitor.sh
+Terminal=false
+X-GNOME-Autostart-enabled=true

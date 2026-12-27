@@ -85,9 +85,21 @@ class OledDisplay:
                 self.device = ssd1306(serial, width=self.cfg.width, height=self.cfg.height)
 
             self.font = ImageFont.truetype(self.cfg.font_path, self.cfg.font_size)
+            try:
+                self.small_font = ImageFont.truetype(self.cfg.font_path, max(8, self.cfg.font_size - 2))
+            except Exception:
+                self.small_font = self.font
             self.clear()
+            print(
+                f"OLED bereit: {self.cfg.driver} {self.cfg.width}x{self.cfg.height} "
+                f"an I2C-Bus {self.cfg.i2c_bus}, Adresse {hex(self.cfg.i2c_addr)}"
+            )
             return True
-        except Exception:
+        except Exception as e:
+            print(
+                f"OLED nicht verfügbar ({type(e).__name__}: {e}); "
+                f"OLED_DRIVER={self.cfg.driver}, Adresse {hex(self.cfg.i2c_addr)}"
+            )
             self.device = None
             self.font = None
             return False
@@ -120,6 +132,42 @@ class OledDisplay:
             draw.rectangle(self.device.bounding_box, outline="black", fill="black")
             draw.rectangle((left, top, right, bottom), outline="white", fill="black")
             draw.text((text_x, text_y), text, font=self.font, fill="white")
+
+    def show_status(self, title: str, detail: str = "") -> None:
+        """Title line plus word-wrapped detail; keeps the newest detail lines."""
+        if not self.device or not self.font:
+            return
+        from luma.core.render import canvas
+        small = getattr(self, "small_font", None) or self.font
+        left, top, right, bottom = self._bounds()
+        width = right - left + 1
+        measure = ImageDraw.Draw(Image.new("1", (1, 1)))
+
+        def text_w(t: str, font) -> int:
+            box = measure.textbbox((0, 0), t, font=font)
+            return box[2] - box[0]
+
+        title_h = self.cfg.font_size + 2
+        line_h = (small.size if hasattr(small, "size") else self.cfg.font_size) + 1
+        max_lines = max(0, (bottom - top + 1 - title_h) // line_h)
+        lines: list[str] = []
+        for word in (detail or "").split():
+            if lines and text_w(f"{lines[-1]} {word}", small) <= width:
+                lines[-1] = f"{lines[-1]} {word}"
+            else:
+                lines.append(word)
+        if max_lines and len(lines) > max_lines:
+            lines = lines[-max_lines:]
+        elif not max_lines:
+            lines = []
+
+        with canvas(self.device) as draw:
+            draw.rectangle(self.device.bounding_box, outline="black", fill="black")
+            draw.text((left, top), title, font=self.font, fill="white")
+            y = top + title_h
+            for line in lines:
+                draw.text((left, y), line, font=small, fill="white")
+                y += line_h
 
     def show_ready(self) -> None:
         self.show_box_and_text("Bereit")

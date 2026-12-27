@@ -4,3 +4,4 @@ __pycache__/
 *.wav
 *.mp3
 .DS_Store
+data/status.log*
