@@ -593,6 +593,132 @@ def play_status_waiting(device: str | int | None = None) -> None:
         return
     play_beep_sequence(count=1, gap_sec=0.0, frequency=720.0, duration_sec=0.12, volume=0.18, device=device, announce=False)
 
+def _notes_wav_bytes(
+    notes: list[tuple[float, float, float]],
+    harmonics: tuple[tuple[int, float], ...] = (),
+    decay_sec: float | None = None,
+    volume: float = 0.15,
+    samplerate: int = 48000,
+) -> bytes:
+    """
+    Render a short note sequence as mono WAV bytes.
+
+    notes: (frequency_hz, start_sec, duration_sec); notes may overlap.
+    harmonics: (multiple, relative_amplitude) added to each note for timbre.
+    decay_sec: exponential decay (bell/marimba-like); None = sustained note.
+    """
+    total = max(start + dur for _, start, dur in notes)
+    out = np.zeros(int(samplerate * total) + 1, dtype=np.float64)
+    fade_len = max(1, int(0.006 * samplerate))
+    for freq, start, dur in notes:
+        n = int(samplerate * dur)
+        t = np.arange(n) / samplerate
+        tone = np.sin(2 * np.pi * freq * t)
+        for mult, amp in harmonics:
+            tone += amp * np.sin(2 * np.pi * freq * mult * t)
+        env = np.exp(-t / decay_sec) if decay_sec else np.ones(n)
+        env[:fade_len] *= np.linspace(0, 1, fade_len)
+        env[-fade_len:] *= np.linspace(1, 0, fade_len)
+        offset = int(samplerate * start)
+        out[offset:offset + n] += tone * env
+    peak = float(np.max(np.abs(out))) or 1.0
+    audio = (out / peak * volume * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(samplerate)
+        wf.writeframes(audio.tobytes())
+    return buf.getvalue()
+
+
+def waiting_chime_wav_bytes() -> bytes:
+    """Soft rising two-note chime (E5 -> A5) with a bell-like decay."""
+    return _notes_wav_bytes(
+        [(659.25, 0.0, 0.45), (880.0, 0.16, 0.55)],
+        harmonics=((2, 0.2), (3, 0.05)),
+        decay_sec=0.18,
+        volume=0.14,
+    )
+
+
+def error_sound_wav_bytes() -> bytes:
+    """Clearly different from the chime: low, buzzy, descending (G4 -> C4)."""
+    return _notes_wav_bytes(
+        [(392.0, 0.0, 0.18), (261.63, 0.22, 0.32)],
+        harmonics=((3, 0.35), (5, 0.18), (7, 0.08)),
+        decay_sec=None,
+        volume=0.22,
+    )
+
+
+def _waiting_interval_sec() -> float:
+    try:
+        return max(0.3, float(os.getenv("WAITING_TONE_INTERVAL_SEC", "2.0")))
+    except ValueError:
+        return 2.0
+
+
+class WaitingTone:
+    """Repeat a pleasant chime in a background thread until stop() is called."""
+
+    def __init__(
+        self,
+        device: str | int | None = None,
+        interval_sec: float | None = None,
+        play_fn=None,
+    ) -> None:
+        self._device = device
+        self._interval = _waiting_interval_sec() if interval_sec is None else interval_sec
+        self._play = play_fn or play_wav_bytes
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.played = 0
+
+    def start(self) -> "WaitingTone":
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+        return self
+
+    def _loop(self) -> None:
+        chime = waiting_chime_wav_bytes()
+        while not self._stop.is_set():
+            try:
+                self._play(chime, device=self._device, announce=False)
+                self.played += 1
+            except Exception as e:
+                print(f"Warteton-Fehler: {e}", file=sys.stderr)
+                return
+            if self._stop.wait(self._interval):
+                return
+
+    def stop(self) -> None:
+        """Stop repeating; waits for a chime in progress (<1 s) so the
+        following playback does not open a second output stream."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+
+def start_waiting_tone(device: str | int | None = None) -> WaitingTone | None:
+    """Acoustic cue while a request to the AI service is running."""
+    if not _status_sound_enabled():
+        return None
+    return WaitingTone(device=device).start()
+
+
+def play_error_sound(device: str | int | None = None) -> None:
+    """Acoustic cue: the AI request (or its answer) failed."""
+    if not _status_sound_enabled():
+        return
+    try:
+        play_wav_bytes(error_sound_wav_bytes(), device=device, announce=False)
+    except Exception as e:
+        print(f"Fehlerton-Fehler: {e}", file=sys.stderr)
+
+
 def play_error_tone(device: str | int | None = None) -> None:
     """Acoustic cue: error."""
     if not _status_sound_enabled():

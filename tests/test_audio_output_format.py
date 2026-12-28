@@ -124,3 +124,37 @@ def test_hdmi_spec_falls_back_to_hifiberry(audio_io):
     sd.check_output_settings = check
     mod.forget_output_selection()
     assert mod.select_output_device("vc4hdmi0", announce=False) == 3
+
+
+def test_waiting_tone_repeats_until_stopped(audio_io):
+    import threading
+    import time
+
+    mod, _ = audio_io
+    played = threading.Event()
+    calls = []
+
+    def fake_play(wav, device=None, announce=True):
+        calls.append(len(wav))
+        if len(calls) >= 3:
+            played.set()
+
+    tone = mod.WaitingTone(interval_sec=0.01, play_fn=fake_play).start()
+    assert played.wait(2)
+    tone.stop()
+    n = len(calls)
+    time.sleep(0.05)
+    assert len(calls) == n  # nothing plays after stop()
+
+
+def test_chime_and_error_sound_are_valid_wavs(audio_io):
+    import io
+    import wave
+
+    mod, _ = audio_io
+    for data in (mod.waiting_chime_wav_bytes(), mod.error_sound_wav_bytes()):
+        with wave.open(io.BytesIO(data)) as wf:
+            assert wf.getsampwidth() == 2 and wf.getnchannels() == 1
+            frames = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+        assert 0.3 < len(frames) / wf.getframerate() < 1.0
+        assert 0 < np.max(np.abs(frames)) < 32767 * 0.3  # audible but not loud

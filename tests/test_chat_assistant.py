@@ -91,3 +91,53 @@ def test_same_question_retried_after_failure(tmp_path):
     assert failed == ["Wie wird das Wetter?"]
     ask(a, "Wie wird das Wetter?")
     assert len(client.requests) == 2
+
+
+class FakeWaiting:
+    def __init__(self):
+        self.stopped = 0
+
+    def stop(self):
+        self.stopped += 1
+
+
+def _patch_sounds(monkeypatch):
+    import src.chat_assistant as ca
+
+    events = []
+    waiting = FakeWaiting()
+
+    def start(device=None):
+        events.append("warten")
+        return waiting
+
+    monkeypatch.setattr(ca, "start_waiting_tone", start)
+    monkeypatch.setattr(ca, "play_error_sound", lambda device=None: events.append("fehler"))
+    return events, waiting
+
+
+def test_waiting_tone_runs_until_answer(tmp_path, monkeypatch):
+    events, waiting = _patch_sounds(monkeypatch)
+    a = make_assistant(tmp_path, FakeClient())
+    ask(a, "Hallo du da")
+    assert events == ["warten"]
+    assert waiting.stopped >= 1
+
+
+def test_error_sound_on_failed_request(tmp_path, monkeypatch):
+    events, waiting = _patch_sounds(monkeypatch)
+    a = make_assistant(tmp_path, FakeClient(fail_times=1))
+    ask(a, "Wie wird das Wetter?")
+    assert events == ["warten", "fehler"]
+    assert waiting.stopped >= 1
+
+
+def test_error_sound_on_empty_answer(tmp_path, monkeypatch):
+    events, _ = _patch_sounds(monkeypatch)
+    client = FakeClient()
+    client.chat.completions.create = lambda model, messages: SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="  "))]
+    )
+    a = make_assistant(tmp_path, client)
+    ask(a, "Hallo du da")
+    assert events == ["warten", "fehler"]

@@ -13,7 +13,7 @@ from typing import Optional, Callable, Deque, Tuple, List, Dict
 
 from openai import OpenAI
 
-from .audio_io import play_wav_bytes, play_status_waiting
+from .audio_io import play_wav_bytes, start_waiting_tone, play_error_sound
 from . import status_monitor as status
 
 class ChatAssistant:
@@ -149,6 +149,7 @@ class ChatAssistant:
 
     def _run(self, text: str, system_prompt_override: Optional[str], use_context: bool = False) -> None:
         answered = False
+        waiting = None
         try:
             if self.echo_input_before_chat:
                 try:
@@ -162,25 +163,30 @@ class ChatAssistant:
                 mode = f"Kontext, {len(messages) - 2} Verlaufsnachrichten" if use_context else "neu"
                 print(f"ChatGPT-Anfrage ({mode}): {text}")
             status.report("DENKE", text)
-            play_status_waiting(device=self.audio_output_device)
+            # Repeating chime while the request and the speech synthesis run.
+            waiting = start_waiting_tone(device=self.audio_output_device)
             chat = self.client.chat.completions.create(
                 model=self.model_chat,
                 messages=messages,
             )
             answer = (chat.choices[0].message.content or "").strip()
             if not answer:
-                return
+                raise RuntimeError("leere Antwort erhalten")
             print(f"ChatGPT: {answer}")
             self._remember_exchange(text, answer, use_context)
             wav_bytes = self._tts_synthesize(answer)
+            self._stop_waiting(waiting)
             self._append_history(text, answer, wav_bytes)
             self._save_history()
             answered = True
             status.report("SPRECHE", answer)
             self._play_wav_bytes(wav_bytes, spoken_text=answer)
         except Exception as e:
+            self._stop_waiting(waiting)
             status.report("FEHLER", f"ChatGPT: {e}")
+            play_error_sound(device=self.audio_output_device)
         finally:
+            self._stop_waiting(waiting)
             with self._lock:
                 self._inflight = False
             if not answered and self._on_request_failed:
@@ -188,6 +194,11 @@ class ChatAssistant:
                     self._on_request_failed(text)
                 except Exception as e:
                     print(f"Callback-Fehler (request_failed): {e}")
+
+    @staticmethod
+    def _stop_waiting(waiting) -> None:
+        if waiting is not None:
+            waiting.stop()
 
     def _echo_input(self, text: str) -> None:
         """Repeat the recognized question; local TTS avoids a cloud round trip."""
