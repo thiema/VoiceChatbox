@@ -158,3 +158,84 @@ def test_chime_and_error_sound_are_valid_wavs(audio_io):
             frames = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
         assert 0.3 < len(frames) / wf.getframerate() < 1.0
         assert 0 < np.max(np.abs(frames)) < 32767 * 0.3  # audible but not loud
+
+
+PI5_WITH_SERVER = PI5_DEVICES + [
+    {"name": "sysdefault", "max_output_channels": 128, "max_input_channels": 128, "default_samplerate": 44100},
+    {"name": "hdmi", "max_output_channels": 2, "max_input_channels": 0, "default_samplerate": 44100},
+    {"name": "default", "max_output_channels": 32, "max_input_channels": 32, "default_samplerate": 44100},
+]
+
+
+def _hdmi_raw_rejected(sd):
+    real_check = sd.check_output_settings
+
+    def check(device=None, samplerate=None, channels=None, dtype=None):
+        if device in (0, 1):
+            raise sd.PortAudioError("Sample format not supported")
+        return real_check(device=device, samplerate=samplerate, channels=channels, dtype=dtype)
+
+    sd.check_output_settings = check
+
+
+def test_fallback_prefers_sound_card_over_default(audio_io):
+    # The log case: AUDIO_OUTPUT_DEVICE=vc4-hdmi-0 used to fall back to "default",
+    # which the systemd service often cannot open after boot.
+    mod, sd = audio_io
+    _devices(sd, PI5_WITH_SERVER)
+    sd.supported = {(44100, "int16"), (48000, "int16")}
+    _hdmi_raw_rejected(sd)
+    mod.forget_output_selection()
+    assert mod.select_output_device("vc4-hdmi-0", announce=False) == 3
+
+
+def _wav(samplerate=48000):
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(samplerate)
+        wf.writeframes(np.zeros(480, dtype=np.int16).tobytes())
+    return buf.getvalue()
+
+
+def test_playback_retries_on_another_device_when_open_fails(audio_io, monkeypatch):
+    mod, sd = audio_io
+    _devices(sd, PI5_WITH_SERVER)
+    sd.supported = {(44100, "int16"), (48000, "int16")}
+    _hdmi_raw_rejected(sd)
+    monkeypatch.setattr(mod, "_mute_output_when_idle", lambda enabled: None)
+    opened = []
+
+    class Stream:
+        def __init__(self, device=None, **kw):
+            opened.append(device)
+            if device == 3:  # e.g. "Device or resource busy" right after boot
+                raise sd.PortAudioError("AlsaOpen failed")
+
+        def start(self):
+            pass
+
+        def write(self, data):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    sd.OutputStream = Stream
+    mod.forget_output_selection()
+    mod._output_failures.clear()
+    mod.play_wav_bytes(_wav(), device="hifiberry", announce=False)
+    assert opened[0] == 3 and opened[-1] not in (0, 1, 3)
+    # the configured card is tried again once the hold time is over
+    mod._output_failures[3] -= mod._OUTPUT_FAILURE_HOLD_SEC + 1
+    opened.clear()
+    sd.OutputStream = type("Ok", (Stream,), {"__init__": lambda self, device=None, **kw: opened.append(device)})
+    mod.play_wav_bytes(_wav(), device="hifiberry", announce=False)
+    assert opened == [3]

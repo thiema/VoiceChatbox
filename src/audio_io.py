@@ -229,9 +229,37 @@ def select_input_device(device_spec: str | int | None, announce: bool = True) ->
             pass
     return device_id
 
-# Devices whose ALSA plugin converts formats itself; preferred as fallback.
-_CONVERTING_OUTPUTS = ("pipewire", "pulse", "default", "sysdefault", "plughw", "hdmi")
+# Fallback order. A sound card addressed directly (e.g. the HifiBerry DAC) comes
+# first: "default"/"pulse"/"pipewire" route through the desktop sound server,
+# which a systemd service often cannot reach after boot (ALSA "AlsaOpen" fails
+# even though the format check passed). HDMI comes last.
+_SOUND_SERVER_OUTPUTS = ("plughw", "sysdefault", "default", "pulse", "pipewire")
 _output_selection_cache: dict[str, int] = {}
+# device_id -> time of the last failed open; such devices are avoided for a while
+_output_failures: dict[int, float] = {}
+_OUTPUT_FAILURE_HOLD_SEC = 60.0
+
+
+def _output_rank(name: str) -> int:
+    name = name.lower()
+    if "hdmi" in name:
+        return len(_SOUND_SERVER_OUTPUTS) + 1
+    for pos, prefix in enumerate(_SOUND_SERVER_OUTPUTS):
+        if name.startswith(prefix):
+            return pos + 1
+    return 0  # a real sound card
+
+
+def _recently_failed(device_id: int | None) -> bool:
+    ts = _output_failures.get(device_id) if device_id is not None else None
+    return ts is not None and (time.time() - ts) < _OUTPUT_FAILURE_HOLD_SEC
+
+
+def mark_output_failed(device_id: int | None) -> None:
+    """Remember that opening this output failed; the next playback picks another."""
+    if device_id is not None:
+        _output_failures[device_id] = time.time()
+    forget_output_selection()
 
 
 def _output_device_usable(device_id: int) -> bool:
@@ -260,17 +288,13 @@ def _output_device_usable(device_id: int) -> bool:
 
 
 def _usable_output_fallback(exclude: int | None = None) -> int | None:
-    """First usable output device, converting ALSA devices (default, pipewire, ...) first."""
-    devices = [(i, d) for i, d in _get_output_devices() if i != exclude]
-
-    def rank(item: tuple[int, dict]) -> int:
-        name = str(item[1].get("name", "")).lower()
-        for pos, prefix in enumerate(_CONVERTING_OUTPUTS):
-            if name.startswith(prefix):
-                return pos
-        return len(_CONVERTING_OUTPUTS)
-
-    for device_id, _ in sorted(devices, key=rank):
+    """First usable output: sound cards, then sound-server devices, HDMI last.
+    Devices that failed to open recently are skipped."""
+    devices = [
+        (i, d) for i, d in _get_output_devices()
+        if i != exclude and not _recently_failed(i)
+    ]
+    for device_id, _ in sorted(devices, key=lambda item: _output_rank(str(item[1].get("name", "")))):
         if _output_device_usable(device_id):
             return device_id
     return None
@@ -305,6 +329,8 @@ def select_output_device(device_spec: str | int | None, announce: bool = True) -
     reason = None
     if device_id is None:
         reason = "nicht gefunden" if device_spec else None
+    elif _recently_failed(device_id):
+        reason = "ließ sich eben nicht öffnen"
     elif not _output_device_usable(device_id):
         reason = "kein unterstütztes Sample-Format (z. B. HDMI-Rohgerät hw:X,Y)"
     if reason is not None or device_id is None:
@@ -334,7 +360,8 @@ def select_output_device(device_spec: str | int | None, announce: bool = True) -
             print(f"Verwendetes Output-Gerät: {dev_info['name']} (ID: {device_id})", file=sys.stderr)
         except Exception:
             pass
-    if device_id is not None:
+    if device_id is not None and reason != "ließ sich eben nicht öffnen":
+        # (after an open failure the configured device is retried later)
         _output_selection_cache[cache_key] = device_id
     return device_id
 
@@ -374,9 +401,18 @@ def _convert_int16(audio: np.ndarray, dtype: str) -> np.ndarray:
 
 
 def play_wav_bytes(wav_bytes: bytes, device: str | int | None = None, announce: bool = True) -> None:
-    """Play WAV audio bytes via the selected output device."""
+    """Play WAV audio bytes; if the output cannot be opened, retry once on the
+    next usable device (e.g. sound server not reachable after boot)."""
     if not wav_bytes:
         return
+    try:
+        _play_wav_bytes_once(wav_bytes, device, announce)
+    except sd.PortAudioError as e:
+        print(f"⚠️  Ausgabe fehlgeschlagen ({e}) – versuche anderes Gerät", file=sys.stderr)
+        _play_wav_bytes_once(wav_bytes, device, announce)
+
+
+def _play_wav_bytes_once(wav_bytes: bytes, device: str | int | None, announce: bool) -> None:
     _mute_output_when_idle(False)
     device_id = select_output_device(device, announce=announce)
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -441,11 +477,15 @@ def play_wav_bytes(wav_bytes: bytes, device: str | int | None = None, announce: 
             dtype=out_dtype,
         )
     except sd.PortAudioError:
-        forget_output_selection()  # re-probe devices on the next playback
+        mark_output_failed(device_id)  # next attempt picks another device
         raise
     _playback_active.set()
     try:
-        stream.start()
+        try:
+            stream.start()
+        except sd.PortAudioError:
+            mark_output_failed(device_id)
+            raise
         stream.write(audio)
     finally:
         _playback_active.clear()
