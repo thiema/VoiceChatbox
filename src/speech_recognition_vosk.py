@@ -36,6 +36,7 @@ from .sentence_detection import (
 )
 from .chat_assistant import ChatAssistant
 from .voice_commands import WAKE_ALIASES, match_command
+from .question_gate import QuestionGate
 from . import status_monitor as status
 
 
@@ -274,6 +275,8 @@ class LiveVoskRecognition:
                  confirm_phrases: tuple[str, ...] | None = None,
                  reject_phrases: tuple[str, ...] | None = None,
                  confirm_timeout_sec: float = 6.0,
+                 read_back_before_chat: bool = False,
+                 read_back_cancel_sec: float = 3.0,
                  vad_rms_threshold: float = 0.01,
                  vad_noise_multiplier: float = 3.0,
                  vad_noise_alpha: float = 0.1,
@@ -341,10 +344,21 @@ class LiveVoskRecognition:
         self.confirm_phrases = confirm_phrases or ("ok", "okay", "ja", "yes")
         self.reject_phrases = reject_phrases or ("nein", "no", "falsch", "abbruch")
         self.confirm_timeout_sec = confirm_timeout_sec
-        self._awaiting_confirm = False
-        self._pending_confirm_text: Optional[str] = None
-        self._pending_confirm_prompt: Optional[str] = None
-        self._confirm_deadline: Optional[float] = None
+        self.read_back_before_chat = read_back_before_chat
+        # Explicit confirmation wins over read-back + veto window.
+        if confirm_before_chat:
+            self._gate = QuestionGate(
+                "confirm", confirm_timeout_sec, self.confirm_phrases, self.reject_phrases
+            )
+        elif read_back_before_chat:
+            self._gate = QuestionGate(
+                "veto",
+                read_back_cancel_sec,
+                self.confirm_phrases,
+                (*self.reject_phrases, *self.stop_phrases, "abbrechen"),
+            )
+        else:
+            self._gate = QuestionGate("off")
         self.vad_rms_threshold = vad_rms_threshold
         self.vad_noise_multiplier = vad_noise_multiplier
         self.vad_noise_alpha = vad_noise_alpha
@@ -722,90 +736,86 @@ class LiveVoskRecognition:
                 print(f"[DEBUG] historie: index {index} not available")
         return True
 
-    def _check_confirmation(self, text: str) -> str | None:
-        norm = self._normalize_command_text(text)
-        padded = f" {norm} "
-        if any(f" {phrase} " in padded for phrase in self.confirm_phrases):
-            return "confirm"
-        if any(f" {phrase} " in padded for phrase in self.reject_phrases):
-            return "reject"
-        return None
-
     def _request_confirmation(self, text: str, system_prompt_override: Optional[str]) -> bool:
-        if self._awaiting_confirm or not self.chat_assistant:
+        """Hold the question back (read-back/veto or confirm). True = held."""
+        if not self.chat_assistant or not self._gate.enabled or self._gate.active:
             return False
-        message = f"Ich habe verstanden: {text}. Sag OK oder Nein."
-        # Avoid feedback loop: ignore own prompt briefly.
-        self._last_tts_text = (message or "").strip().lower()
-        self._ignore_until = time.time() + self.chat_ignore_after_tts_sec
         try:
-            if hasattr(self.chat_assistant, "speak_blocking"):
+            if self._gate.mode == "confirm":
+                message = f"Ich habe verstanden: {text}. Sag OK oder Nein."
+                self._last_tts_text = self._normalize_command_text(message)
                 ok = self.chat_assistant.speak_blocking(message, notify=False)
             else:
-                self.chat_assistant.speak(message, notify=False)
-                ok = True
+                status.report("VORLESEN", text)
+                ok = self.chat_assistant.read_back_blocking(text)
         except Exception as e:
-            if self.debug_logs:
-                print(f"[DEBUG] confirm: tts failed ({e})")
+            print(f"Vorlesen fehlgeschlagen: {e} – sende direkt")
             return False
         if not ok:
             return False
-        if self.debug_logs:
-            print(f"[DEBUG] confirm: ask '{text}'")
-        self._awaiting_confirm = True
-        self._pending_confirm_text = text
-        self._pending_confirm_prompt = system_prompt_override
-        self._confirm_deadline = time.time() + self.confirm_timeout_sec
+        # Blocks queued while we were speaking contain our own voice.
+        self._drain_audio_queue()
+        self._ignore_until = time.time() + 0.4
+        self._gate.arm(text, system_prompt_override, time.time())
+        self._last_activity_ts = time.time()
+        if self._gate.mode == "veto":
+            status.report(
+                "WARTE",
+                f"{self._gate.window_sec:.0f} s – 'nein' oder 'stopp' bricht ab",
+            )
+        self._debug(f"gate: {self._gate.mode} '{text}'")
         return True
 
-    def _cancel_confirmation(self) -> None:
-        if self.chat_assistant:
-            message = "Okay, verworfen."
-            self._last_tts_text = (message or "").strip().lower()
-            self._ignore_until = time.time() + self.chat_ignore_after_tts_sec
-            self.chat_assistant.speak(message, notify=False)
-        self._awaiting_confirm = False
-        self._pending_confirm_text = None
-        self._pending_confirm_prompt = None
-        self._confirm_deadline = None
+    def _reset_question_text(self) -> None:
         self.current_text = ""
         self._pending_prefix = ""
         if self.semantic_processor:
             self.semantic_processor.reset()
+
+    def _send_pending_question(self) -> None:
+        text, prompt = self._gate.take()
+        self._reset_question_text()
+        if text and self.chat_assistant:
+            self._debug(f"gate: send '{text}'")
+            self.chat_assistant.handle_text(text, system_prompt_override=prompt)
+
+    def _cancel_confirmation(self) -> None:
+        text, _ = self._gate.take()
+        self._last_chat_text = None  # the same question may be asked again
+        status.report("ABGEBROCHEN", f"nicht gesendet: {text}" if text else "Frage verworfen")
+        try:
+            play_hangup_tone(device=self.audio_output_device, announce=False)
+        except Exception as e:
+            print(f"Ton-Fehler: {e}")
+        self._reset_question_text()
         self._last_activity_ts = time.time()
         self._force_ready_until = time.time() + self.ready_hold_sec
         self._set_listening(True, "Frage verworfen", context_mode=False, announce=False)
 
     def _handle_confirmation(self, text: str) -> bool:
-        if not self._awaiting_confirm:
+        """Utterance while a question is held back. True = consumed."""
+        if not self._gate.active:
             return False
-        decision = self._check_confirmation(text)
-        if not decision:
-            return True
-        if decision == "confirm" and self.chat_assistant and self._pending_confirm_text:
-            if self.debug_logs:
-                print(f"[DEBUG] confirm: send '{self._pending_confirm_text}'")
-            self.chat_assistant.handle_text(
-                self._pending_confirm_text,
-                system_prompt_override=self._pending_confirm_prompt,
-            )
-        else:
+        decision = self._gate.decide(text)
+        if decision == "send":
+            self._send_pending_question()
+        elif decision == "cancel":
             self._cancel_confirmation()
-            return True
-        self._awaiting_confirm = False
-        self._pending_confirm_text = None
-        self._pending_confirm_prompt = None
-        self._confirm_deadline = None
-        self.current_text = ""
-        self._pending_prefix = ""
-        if self.semantic_processor:
-            self.semantic_processor.reset()
+        else:
+            self._debug(f"gate: ignored '{text}'")
         return True
+
+    def _check_gate_timeout(self) -> None:
+        action = self._gate.on_tick(time.time(), self._speech_active)
+        if action == "send":
+            self._send_pending_question()
+        elif action == "cancel":
+            self._cancel_confirmation()
 
     def _finalize_current_text(self) -> None:
         if not self.pause_duration:
             return
-        if self._awaiting_confirm:
+        if self._gate.active:
             return
         if not self.listening_active:
             self._speech_active = False
@@ -827,7 +837,7 @@ class LiveVoskRecognition:
                 self._last_chat_text = text
                 if self.debug_logs:
                     print(f"[DEBUG] prompt=NEW" if not self.context_mode else "[DEBUG] prompt=KONTEXT")
-                if self.confirm_before_chat and self._request_confirmation(text, self._current_prompt()):
+                if self._request_confirmation(text, self._current_prompt()):
                     pass
                 else:
                     self.chat_assistant.handle_text(
@@ -871,15 +881,13 @@ class LiveVoskRecognition:
             if self.chat_filter_debug:
                 print("ChatGPT-Filter: blockiert (nach TTS)")
             return
+        if self._handle_confirmation(text):
+            return
         norm_text = self._normalize_command_text(text)
         if self._last_tts_text and norm_text:
             if norm_text in self._last_tts_text or self._last_tts_text in norm_text:
                 if self.chat_filter_debug:
                     print("ChatGPT-Filter: blockiert (Echo von TTS)")
-                return
-
-        if self._awaiting_confirm:
-            if self._handle_confirmation(text):
                 return
 
         if self._handle_history_command(text):
@@ -961,7 +969,7 @@ class LiveVoskRecognition:
                                     if not self.context_mode
                                     else "[DEBUG] prompt=KONTEXT"
                                 )
-                            if self.confirm_before_chat and self._request_confirmation(
+                            if self._request_confirmation(
                                 sentence.text, self._current_prompt()
                             ):
                                 pass
@@ -1005,7 +1013,7 @@ class LiveVoskRecognition:
                                 if not self.context_mode
                                 else "[DEBUG] prompt=KONTEXT"
                             )
-                        if self.confirm_before_chat and self._request_confirmation(
+                        if self._request_confirmation(
                             text, self._current_prompt()
                         ):
                             pass
@@ -1308,8 +1316,8 @@ class LiveVoskRecognition:
 
     def _process_frame(self, raw_frame: np.ndarray) -> None:
         """VAD + one KaldiRecognizer per utterance on continuous frames."""
-        if self._awaiting_confirm and self._confirm_deadline and time.time() > self._confirm_deadline:
-            self._cancel_confirmation()
+        if self._gate.active:
+            self._check_gate_timeout()
 
         frame_sec = len(raw_frame) / float(self.samplerate)
         is_speech = self._detect_speech(raw_frame, threshold=0.005)
@@ -1319,6 +1327,8 @@ class LiveVoskRecognition:
             self._push_preroll(raw_frame)
             if self._speech_active and self._utt_rec is not None:
                 pause = self.pause_duration if self.pause_duration else 1.2
+                if self._gate.active:
+                    pause = min(pause, 0.6)  # answer to the gate is short ("nein")
                 self._silence_sec += frame_sec
                 # Feed trailing silence without heavy OLED partials
                 self._feed_utt(raw_frame)
@@ -1542,7 +1552,8 @@ def run_live_vosk_recognition(
             model_tts=settings.model_tts,
             tts_voice=settings.tts_voice,
             audio_output_device=settings.audio_output_device,
-            echo_input_before_chat=settings.echo_input_before_chat,
+            # The recognizer reads the question back itself (with veto window).
+            echo_input_before_chat=settings.echo_input_before_chat and not settings.read_back_before_chat,
             echo_input_local_tts=settings.echo_input_local_tts,
             announce_chat_request=settings.announce_chat_request,
             history_path=settings.history_path,
@@ -1594,6 +1605,8 @@ def run_live_vosk_recognition(
         confirm_phrases=tuple(settings.confirm_phrases),
         reject_phrases=tuple(settings.reject_phrases),
         confirm_timeout_sec=settings.confirm_timeout_sec,
+        read_back_before_chat=settings.read_back_before_chat,
+        read_back_cancel_sec=settings.read_back_cancel_sec,
         enable_audio_processing=settings.enable_audio_processing,
         pause_duration=settings.vosk_pause_duration,
         vad_rms_threshold=settings.vad_rms_threshold,

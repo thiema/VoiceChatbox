@@ -133,6 +133,19 @@ class ChatAssistant:
             print(f"TTS-Fehler: {e}")
             return False
 
+    def read_back_blocking(self, text: str) -> bool:
+        """Read the question back (local TTS if available, else cloud) and
+        wait until it has been played. Returns success."""
+        text = (text or "").strip()
+        if not text:
+            return False
+        try:
+            self._echo_input(text)
+            return True
+        except Exception as e:
+            print(f"Vorlese-Fehler: {e}")
+            return False
+
     def _build_messages(self, text: str, system_prompt: str, use_context: bool) -> List[Dict[str, str]]:
         messages = [{"role": "system", "content": system_prompt}]
         if use_context:

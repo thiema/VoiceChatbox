@@ -61,6 +61,8 @@ class Settings:
     announce_chat_request: bool
     confirm_before_chat: bool
     confirm_phrases: list[str]
+    read_back_before_chat: bool
+    read_back_cancel_sec: float
     reject_phrases: list[str]
     vosk_chunk_duration: float
     vosk_pause_duration: float
@@ -122,7 +124,9 @@ def load_settings() -> Settings:
     announce_chat_request = _get_bool("ANNOUNCE_CHAT_REQUEST", True)
     confirm_before_chat = _get_bool("CONFIRM_BEFORE_CHAT", False)
     confirm_phrases = [p.strip().lower() for p in os.getenv("CONFIRM_PHRASES", "ok,okay,ja,yes").split(",") if p.strip()]
-    reject_phrases = [p.strip().lower() for p in os.getenv("REJECT_PHRASES", "nein,no,falsch,abbruch").split(",") if p.strip()]
+    read_back_before_chat = _get_bool("READ_BACK_BEFORE_CHAT", True)
+    read_back_cancel_sec = float(os.getenv("READ_BACK_CANCEL_SEC", "3.0"))
+    reject_phrases = [p.strip().lower() for p in os.getenv("REJECT_PHRASES", "nein,nee,no,falsch,abbruch,abbrechen").split(",") if p.strip()]
     vosk_chunk_duration = float(os.getenv("VOSK_CHUNK_DURATION", "3.0"))  # legacy (streaming uses VAD frames)
     vosk_pause_duration = float(os.getenv("VOSK_PAUSE_DURATION", "1.2"))
     confirm_timeout_sec = float(os.getenv("CONFIRM_TIMEOUT_SEC", "6.0"))
@@ -200,6 +204,8 @@ def load_settings() -> Settings:
         announce_chat_request=announce_chat_request,
         confirm_before_chat=confirm_before_chat,
         confirm_phrases=confirm_phrases,
+        read_back_before_chat=read_back_before_chat,
+        read_back_cancel_sec=read_back_cancel_sec,
         reject_phrases=reject_phrases,
         vosk_chunk_duration=vosk_chunk_duration,
         vosk_pause_duration=vosk_pause_duration,

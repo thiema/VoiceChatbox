@@ -141,3 +141,18 @@ def test_error_sound_on_empty_answer(tmp_path, monkeypatch):
     a = make_assistant(tmp_path, client)
     ask(a, "Hallo du da")
     assert events == ["warten", "fehler"]
+
+
+def test_read_back_blocking_uses_echo_and_reports_failure(tmp_path):
+    a = make_assistant(tmp_path, FakeClient())
+    spoken = []
+    a._echo_input = lambda text: spoken.append(text)
+    assert a.read_back_blocking(" Wie wird das Wetter? ")
+    assert spoken == ["Wie wird das Wetter?"]
+
+    def broken(text):
+        raise ConnectionError("netz weg")
+
+    a._echo_input = broken
+    assert not a.read_back_blocking("Hallo")
+    assert not a.read_back_blocking("  ")
